@@ -18,6 +18,7 @@ trap 'rm -rf "${WORKDIR}"' EXIT
 
 FAILED=0
 
+# Save JSON body; return 0 only on HTTP 200 + valid JSON.
 fetch_api() {
   local name="$1"
   local path="$2"
@@ -60,26 +61,105 @@ fetch_api() {
   fi
 
   if [[ "${http_code}" != "200" ]]; then
-    echo "WARN ${name}: HTTP ${http_code} (JSON saved) ${url}" >&2
+    echo "WARN ${name}: HTTP ${http_code} ${url}" >&2
     FAILED=$((FAILED + 1))
-  else
-    echo "OK   ${name}" >&2
+    return 1
   fi
+
+  echo "OK   ${name} ${url}" >&2
+  return 0
+}
+
+# Disk Usage API: newer Recon uses /namespace/usage; CDP 7.1.x often has /namespace/du (HDDS-13130).
+fetch_namespace_usage() {
+  local name="$1"
+  local with_replica="${2:-false}"
+  local segment raw meta http_code url
+  local outfile="${WORKDIR}/${name}.raw"
+
+  for segment in usage du; do
+    url="${RECON}/api/v1/namespace/${segment}"
+    meta="${WORKDIR}/${name}.meta"
+
+    local curl_args=("${CURL_OPTS[@]}" -G -w '%{http_code}' -o "${outfile}")
+    curl_args+=(--data-urlencode 'path=/')
+    curl_args+=(--data-urlencode 'files=false')
+    curl_args+=(--data-urlencode 'sortSubPaths=false')
+    if [[ "${with_replica}" == "true" ]]; then
+      curl_args+=(--data-urlencode 'replica=true')
+    fi
+
+    http_code="$(curl "${curl_args[@]}" "${url}" 2>"${meta}" || true)"
+
+    if [[ "${http_code}" == "200" ]] && [[ -s "${outfile}" ]] \
+        && jq -e . "${outfile}" > "${WORKDIR}/${name}.json" 2>"${meta}"; then
+      jq --arg api_path "/api/v1/namespace/${segment}" \
+        '. + {_api_path: $api_path}' "${WORKDIR}/${name}.json" \
+        > "${WORKDIR}/${name}.json.tmp"
+      mv "${WORKDIR}/${name}.json.tmp" "${WORKDIR}/${name}.json"
+      echo "OK   ${name} ${url}" >&2
+      return 0
+    fi
+
+    if [[ -s "${outfile}" ]]; then
+      echo "SKIP ${name}: HTTP ${http_code} ${url}" >&2
+      head -c 120 "${outfile}" | tr '\n' ' ' >&2
+      echo >&2
+    else
+      echo "SKIP ${name}: empty body (HTTP ${http_code}) ${url}" >&2
+    fi
+  done
+
+  echo "FAIL ${name}: no working namespace endpoint (tried /namespace/usage and /namespace/du)" >&2
+  jq -n \
+    --arg name "${name}" \
+    '{_error: $name, tried: ["/api/v1/namespace/usage", "/api/v1/namespace/du"]}' \
+    > "${WORKDIR}/${name}.json"
+  FAILED=$((FAILED + 1))
+  return 1
 }
 
 echo "Recon: ${RECON}" >&2
 echo "Output: ${OUT}" >&2
 
 fetch_api cluster_state '/clusterState'
-# files=false: only root size (matches Disk Usage total); avoids huge payloads
-fetch_api namespace_logical '/namespace/usage?path=/&files=false&sortSubPaths=false'
-fetch_api namespace_replica '/namespace/usage?path=/&files=false&sortSubPaths=false&replica=true'
-fetch_api open_keys_summary '/keys/open/summary'
-fetch_api open_mpu_summary '/keys/open/mpu/summary'
-fetch_api delete_pending_summary '/keys/deletePending/summary'
-fetch_api pending_scm '/pendingDeletion?component=scm'
-fetch_api pending_om '/pendingDeletion?component=om'
-fetch_api deleted_containers '/containers/deleted?limit=1000'
+fetch_namespace_usage namespace_logical false
+fetch_namespace_usage namespace_replica true
+OPTIONAL_FAILED=0
+fetch_optional() {
+  if ! fetch_api "$@"; then
+    OPTIONAL_FAILED=$((OPTIONAL_FAILED + 1))
+  fi
+}
+
+fetch_optional open_keys_summary '/keys/open/summary'
+fetch_optional open_mpu_summary '/keys/open/mpu/summary'
+fetch_optional delete_pending_summary '/keys/deletePending/summary'
+fetch_optional pending_scm '/pendingDeletion?component=scm'
+fetch_optional pending_om '/pendingDeletion?component=om'
+fetch_optional deleted_containers '/containers/deleted?limit=1000'
+
+# Capacity page fallback (globalNamespace.totalUsedSpace is a broader estimate).
+if jq -e '._error' "${WORKDIR}/namespace_logical.json" >/dev/null 2>&1; then
+  if fetch_api storage_distribution '/storageDistribution'; then
+    jq \
+      --slurpfile sd "${WORKDIR}/storage_distribution.json" \
+      '
+        ($sd[0].globalNamespace // {}) as $gn |
+        {
+          _api_path: "/api/v1/storageDistribution",
+          _fallback: true,
+          status: "OK",
+          path: "/",
+          size: ($gn.totalUsedSpace // 0),
+          sizeWithReplica: -1,
+          note: "globalNamespace.totalUsedSpace from Capacity API; not identical to Disk Usage logical DU"
+        }
+      ' > "${WORKDIR}/namespace_logical.json"
+    echo "OK   namespace_logical (fallback via storageDistribution)" >&2
+    FAILED=$((FAILED - 1))
+  fi
+fi
 
 deleted_stats="$(
   jq -n \
@@ -132,13 +212,15 @@ jq -n \
       disk_usage_logical: "namespace_logical.size at path=/ (like hdfs dfs -du)",
       disk_usage_replicated: "namespace_replica.sizeWithReplica",
       deleted_containers: "sample limit=1000; sum usedBytes is sample only",
-      namespace_query: "files=false (aggregate only; avoids multi-MB JSON)"
+      namespace_api: "tries /namespace/usage then /namespace/du (CDP 7.1.x often has /du only)"
     }
   }' > "${OUT}"
 
 echo "Wrote ${OUT}" >&2
 jq '{
   fetch_failures: .fetch_failures,
+  namespace_api: .namespace_logical._api_path,
+  namespace_fallback: .namespace_logical._fallback,
   storage_used: .cluster_state.storageReport.used,
   storage_capacity: .cluster_state.storageReport.capacity,
   logical_size: .namespace_logical.size,
@@ -148,7 +230,10 @@ jq '{
   deleted_containers_sample_count: .deleted_containers_sample_count
 }' "${OUT}"
 
+if [[ "${OPTIONAL_FAILED}" -gt 0 ]]; then
+  echo "Note: ${OPTIONAL_FAILED} optional endpoint(s) failed (output still written)." >&2
+fi
 if [[ "${FAILED}" -gt 0 ]]; then
-  echo "Completed with ${FAILED} endpoint warning(s). Check messages above." >&2
+  echo "Completed with ${FAILED} required endpoint failure(s). Check messages above." >&2
   exit 2
 fi
