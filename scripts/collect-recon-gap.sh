@@ -18,6 +18,56 @@ trap 'rm -rf "${WORKDIR}"' EXIT
 
 FAILED=0
 
+# Binary units (KiB, MiB, GiB, TiB, PiB).
+human_bytes() {
+  local b="${1:-0}"
+  if [[ -z "${b}" || "${b}" == "null" || ! "${b}" =~ ^-?[0-9]+$ ]]; then
+    echo "n/a"
+    return
+  fi
+  if (( b < 0 )); then
+    echo "n/a"
+    return
+  fi
+  awk -v b="${b}" '
+    BEGIN {
+      split("B KiB MiB GiB TiB PiB EiB", u, " ")
+      i = 1
+      v = b + 0
+      while (v >= 1024 && i < 7) { v /= 1024; i++ }
+      if (i == 1) printf "%d %s", v, u[i]
+      else printf "%.2f %s", v, u[i]
+    }
+  '
+}
+
+print_summary() {
+  local physical logical replica capacity open_rep del_rep del_cnt keys status ratio
+  physical="$(jq -r '.cluster_state.storageReport.used // 0' "${OUT}")"
+  capacity="$(jq -r '.cluster_state.storageReport.capacity // 0' "${OUT}")"
+  logical="$(jq -r '.namespace_logical.size // 0' "${OUT}")"
+  replica="$(jq -r '.namespace_replica.sizeWithReplica // -1' "${OUT}")"
+  open_rep="$(jq -r '.open_keys_summary.totalReplicatedDataSize // 0' "${OUT}")"
+  del_rep="$(jq -r '.delete_pending_summary.totalReplicatedDataSize // 0' "${OUT}")"
+  del_cnt="$(jq -r '.deleted_containers_sample_count // 0' "${OUT}")"
+  keys="$(jq -r '.cluster_state.keys // 0' "${OUT}")"
+  status="$(jq -r '.namespace_logical.status // "?"' "${OUT}")"
+
+  if [[ "${replica}" == "-1" || "${replica}" == "null" ]]; then
+    replica="n/a"
+  else
+    replica="$(human_bytes "${replica}")"
+  fi
+
+  if [[ "${logical}" =~ ^[0-9]+$ ]] && (( logical > 0 )); then
+    ratio="$(awk -v p="${physical}" -v l="${logical}" 'BEGIN { printf "%.1fx", p / l }')"
+  else
+    ratio="n/a"
+  fi
+
+  echo "SUMMARY: capacity=$(human_bytes "${capacity}") | Overview physical=$(human_bytes "${physical}") | Disk Usage logical=$(human_bytes "${logical}") | logical replicated=${replica} | physical÷logical=${ratio} | keys=${keys} | open-keys replicated=$(human_bytes "${open_rep}") | delete-pending replicated=$(human_bytes "${del_rep}") | deleted-containers sample=${del_cnt} | namespace=${status}"
+}
+
 fetch_api() {
   local name="$1"
   local path="$2"
@@ -139,17 +189,7 @@ jq -n \
   }' > "${OUT}"
 
 echo "Wrote ${OUT}" >&2
-jq '{
-  fetch_failures: .fetch_failures,
-  storage_used_bytes: .cluster_state.storageReport.used,
-  storage_capacity_bytes: .cluster_state.storageReport.capacity,
-  logical_size_bytes: .namespace_logical.size,
-  replicated_size_bytes: .namespace_replica.sizeWithReplica,
-  namespace_status: .namespace_logical.status,
-  open_keys: .open_keys_summary,
-  delete_pending_keys: .delete_pending_summary,
-  deleted_containers_sample_count: .deleted_containers_sample_count
-}' "${OUT}"
+print_summary
 
 if [[ "${FAILED}" -gt 0 ]]; then
   exit 2
